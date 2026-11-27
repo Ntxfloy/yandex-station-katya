@@ -109,15 +109,24 @@ func (r *PCAudioReceiver) udpLoop() {
 }
 
 func (r *PCAudioReceiver) openPlayer() error {
-	// 45ms buffer / 10ms period @ 48kHz stereo S16_LE on soft_volume (obeys Master & shares dmix!)
-	cmd := exec.Command("aplay", "-q", "-D", r.spkDev, "-f", "S16_LE", "-r", "48000", "-c", "2",
-		"--buffer-time=45000", "--period-time=10000")
+	// 120ms buffer / 20ms period @ 48kHz stereo S16_LE on soft_volume: absorbs Wi-Fi jitter with zero XRUNs!
+	cmd := exec.Command("aplay", "-D", r.spkDev, "-f", "S16_LE", "-r", "48000", "-c", "2",
+		"--buffer-time=120000", "--period-time=20000")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
 	}
+	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
 		return err
+	}
+	if stderr != nil {
+		go func() {
+			b, _ := io.ReadAll(io.LimitReader(stderr, 4096))
+			if s := string(b); len(s) > 0 {
+				log.Printf("[PC-AUDIO aplay] %s", s)
+			}
+		}()
 	}
 	r.mu.Lock()
 	r.cmd = cmd
@@ -125,7 +134,7 @@ func (r *PCAudioReceiver) openPlayer() error {
 	r.curGain = 1.0
 	r.mu.Unlock()
 	r.active.Store(true)
-	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz stereo, 45ms buf)", r.spkDev)
+	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz stereo, 120ms buf)", r.spkDev)
 	return nil
 }
 

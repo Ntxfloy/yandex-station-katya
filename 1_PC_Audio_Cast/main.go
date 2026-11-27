@@ -511,9 +511,10 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 			return true, false
 		}
 		if int32(hr) < 0 || pktFrames == 0 {
-			if time.Since(lastLog) >= time.Second {
+			if time.Since(lastLog) >= 2*time.Second {
 				lastLog = time.Now()
-				fmt.Printf("\r-> %s | pkts=%d | in=%.3f x%.1f %s (waiting...)   ", target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak))
+				fmt.Printf("[%s] -> %s | pkts=%d | in=%.3f x%.1f %s | idle/waiting\n",
+					time.Now().Format("15:04:05"), target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak))
 				sender.inPeak = 0
 				sender.outPeak = 0
 			}
@@ -613,13 +614,14 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 			}
 		}
 
-		if time.Since(lastLog) >= time.Second {
+		if time.Since(lastLog) >= 2*time.Second {
 			lastLog = time.Now()
 			st := "LIVE"
 			if silentCount >= srcRate {
 				st = "silent"
 			}
-			fmt.Printf("\r-> %s | pkts=%d | in=%.3f x%.1f %s | %s        ", target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak), st)
+			fmt.Printf("[%s] -> %s | pkts=%d | in=%.3f x%.1f %s | %s\n",
+				time.Now().Format("15:04:05"), target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak), st)
 			sender.inPeak = 0
 			sender.outPeak = 0
 		}
