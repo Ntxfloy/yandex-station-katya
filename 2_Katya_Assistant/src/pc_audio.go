@@ -43,7 +43,7 @@ func newPCAudioReceiver(port int, spkDev string, shouldDuck func() bool) *PCAudi
 		spkDev:     spkDev,
 		shouldDuck: shouldDuck,
 		curGain:    1.0,
-		writeCh:    make(chan []byte, 24), // ~120ms max queue, drops old packets to guarantee ultra-low latency
+		writeCh:    make(chan []byte, 8), // 40ms hard cap: prevents latency drift!
 	}
 	r.remoteIP.Store("")
 	go r.udpLoop()
@@ -73,7 +73,7 @@ func (r *PCAudioReceiver) udpLoop() {
 		log.Printf("[PC-AUDIO] listen :%d err: %v", r.port, err)
 		return
 	}
-	_ = conn.SetReadBuffer(256 * 1024)
+	_ = conn.SetReadBuffer(64 * 1024)
 	log.Printf("[PC-AUDIO] Ultra-low-latency receiver listening on UDP :%d (48kHz stereo S16_LE)", r.port)
 
 	buf := make([]byte, 4096)
@@ -92,26 +92,24 @@ func (r *PCAudioReceiver) udpLoop() {
 		if src != nil {
 			r.remoteIP.Store(src.IP.String())
 		}
-		select {
-		case r.writeCh <- pcm:
-		default:
-			// Drop oldest frame to prevent latency buildup!
+		// Anti-drift: keep queue <= 4 packets (20ms) so latency never accumulates over time
+		for len(r.writeCh) >= 5 {
 			select {
 			case <-r.writeCh:
 			default:
 			}
-			select {
-			case r.writeCh <- pcm:
-			default:
-			}
+		}
+		select {
+		case r.writeCh <- pcm:
+		default:
 		}
 	}
 }
 
 func (r *PCAudioReceiver) openPlayer() error {
-	// 120ms buffer / 20ms period @ 48kHz stereo S16_LE on soft_volume: absorbs Wi-Fi jitter with zero XRUNs!
+	// Exact dmix-aligned ultra-low-latency: period=20ms (matches dmix 960 frames!), buffer=40ms (2 periods), start-delay=20ms (1 period)!
 	cmd := exec.Command("aplay", "-D", r.spkDev, "-f", "S16_LE", "-r", "48000", "-c", "2",
-		"--buffer-time=120000", "--period-time=20000")
+		"--period-time=20000", "--buffer-time=40000", "--start-delay=20000")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -134,7 +132,7 @@ func (r *PCAudioReceiver) openPlayer() error {
 	r.curGain = 1.0
 	r.mu.Unlock()
 	r.active.Store(true)
-	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz stereo, 120ms buf)", r.spkDev)
+	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz stereo, 40ms buf / 20ms start)", r.spkDev)
 	return nil
 }
 

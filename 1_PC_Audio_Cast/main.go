@@ -61,9 +61,16 @@ var (
 
 	kernel32                 = syscall.NewLazyDLL("kernel32.dll")
 	procSetConsoleCtrlHandle = kernel32.NewProc("SetConsoleCtrlHandler")
+	procGetCurrentProcess    = kernel32.NewProc("GetCurrentProcess")
+	procSetPriorityClass     = kernel32.NewProc("SetPriorityClass")
+
+	winmm               = syscall.NewLazyDLL("winmm.dll")
+	procTimeBeginPeriod = winmm.NewProc("timeBeginPeriod")
+	procTimeEndPeriod   = winmm.NewProc("timeEndPeriod")
 )
 
 const (
+	highPriorityClass          = 0x00000080
 	clsctxAll                  = 23
 	audclntShareModeShared     = 0
 	audclntStreamFlagsLoopback = 0x00020000
@@ -238,7 +245,14 @@ func newPacketSender(addr string, autoGain bool) (*packetSender, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = conn.SetWriteBuffer(65536)
+	_ = conn.SetWriteBuffer(32768)
+	// Mark UDP packets as DSCP EF (0xB8 = WMM AC_VO Voice priority) so router prioritizes audio ahead of traffic!
+	if rc, rerr := conn.SyscallConn(); rerr == nil {
+		_ = rc.Control(func(fd uintptr) {
+			const ipTOS = 3
+			_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, ipTOS, 0xB8)
+		})
+	}
 	return &packetSender{conn: conn, buf: make([]byte, 0, 4096), autoGain: autoGain, gain: 1.0}, nil
 }
 
@@ -488,7 +502,7 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 	}
 	defer syscall.SyscallN(audioClient.fn(11), uintptr(unsafe.Pointer(audioClient)))
 
-	fmt.Printf("Streaming (%d Hz, %d ch, %d-bit float=%v) -> %s (~25ms). Press Ctrl+C to stop.\n", srcRate, srcCh, srcBits, isFloat, target)
+	fmt.Printf("Streaming (%d Hz, %d ch, %d-bit float=%v) -> %s [ULTRA-LOW LATENCY ~30-40ms, WMM Voice QoS]. Ctrl+C to stop.\n", srcRate, srcCh, srcBits, isFloat, target)
 
 	ratio := float64(srcRate) / 48000.0
 	var phase float64
@@ -518,7 +532,7 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 				sender.inPeak = 0
 				sender.outPeak = 0
 			}
-			time.Sleep(4 * time.Millisecond)
+			time.Sleep(1 * time.Millisecond)
 			continue
 		}
 
@@ -654,6 +668,13 @@ func main() {
 	if *testTone {
 		sendTestChord(sender)
 		return
+	}
+
+	// Enable 1ms Windows scheduler resolution (instead of default 15.6ms!) + high process priority for ultra-low jitter
+	_, _, _ = procTimeBeginPeriod.Call(1)
+	defer procTimeEndPeriod.Call(1)
+	if hProc, _, _ := procGetCurrentProcess.Call(); hProc != 0 {
+		_, _, _ = procSetPriorityClass.Call(hProc, highPriorityClass)
 	}
 
 	hr, _, _ := procCoInitEx.Call(0, 0)
