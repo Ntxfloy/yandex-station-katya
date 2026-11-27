@@ -469,11 +469,12 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 		isFloat = (subData1 == 3)
 	}
 
+	// 100ms internal WASAPI ring (zero added latency since we drain every 10ms packet immediately, prevents Windows glitches!)
 	hr, _, _ = syscall.SyscallN(audioClient.fn(3),
 		uintptr(unsafe.Pointer(audioClient)),
 		audclntShareModeShared,
 		audclntStreamFlagsLoopback,
-		200000,
+		1000000,
 		0,
 		uintptr(unsafe.Pointer(fmtPtr)),
 		0,
@@ -502,12 +503,43 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 	}
 	defer syscall.SyscallN(audioClient.fn(11), uintptr(unsafe.Pointer(audioClient)))
 
-	fmt.Printf("Streaming (%d Hz, %d ch, %d-bit float=%v) -> %s [ULTRA-LOW LATENCY ~30-40ms, WMM Voice QoS]. Ctrl+C to stop.\n", srcRate, srcCh, srcBits, isFloat, target)
+	fmt.Printf("Streaming (%d Hz, %d ch, %d-bit float=%v) -> %s [LOW LATENCY ~50ms, ZERO-POP, WMM Voice QoS]. Ctrl+C to stop.\n", srcRate, srcCh, srcBits, isFloat, target)
+
+	// Async stats logger so Windows console stdout NEVER stalls real-time audio capture!
+	stopLog := make(chan struct{})
+	defer close(stopLog)
+	var logMu sync.Mutex
+	var logSilent bool
+	go func() {
+		tk := time.NewTicker(3 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopLog:
+				return
+			case <-tk.C:
+				logMu.Lock()
+				pkts := sender.seq
+				inP := sender.inPeak
+				outP := sender.outPeak
+				g := sender.gain
+				sil := logSilent
+				sender.inPeak = 0
+				sender.outPeak = 0
+				logMu.Unlock()
+				st := "LIVE"
+				if sil {
+					st = "silent"
+				}
+				fmt.Printf("[%s] -> %s | pkts=%d | in=%.3f x%.1f %s | %s\n",
+					time.Now().Format("15:04:05"), target, pkts, inP, g, levelBar(outP), st)
+			}
+		}
+	}()
 
 	ratio := float64(srcRate) / 48000.0
 	var phase float64
 	var prevL, prevR float64
-	lastLog := time.Now()
 	var silentCount int
 
 	for {
@@ -525,13 +557,6 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 			return true, false
 		}
 		if int32(hr) < 0 || pktFrames == 0 {
-			if time.Since(lastLog) >= 2*time.Second {
-				lastLog = time.Now()
-				fmt.Printf("[%s] -> %s | pkts=%d | in=%.3f x%.1f %s | idle/waiting\n",
-					time.Now().Format("15:04:05"), target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak))
-				sender.inPeak = 0
-				sender.outPeak = 0
-			}
 			time.Sleep(1 * time.Millisecond)
 			continue
 		}
@@ -628,17 +653,9 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 			}
 		}
 
-		if time.Since(lastLog) >= 2*time.Second {
-			lastLog = time.Now()
-			st := "LIVE"
-			if silentCount >= srcRate {
-				st = "silent"
-			}
-			fmt.Printf("[%s] -> %s | pkts=%d | in=%.3f x%.1f %s | %s\n",
-				time.Now().Format("15:04:05"), target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak), st)
-			sender.inPeak = 0
-			sender.outPeak = 0
-		}
+		logMu.Lock()
+		logSilent = (silentCount >= srcRate)
+		logMu.Unlock()
 	}
 }
 

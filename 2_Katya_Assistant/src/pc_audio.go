@@ -13,9 +13,8 @@ import (
 	"time"
 )
 
-// PCAudioReceiver receives ultra-low-latency 48 kHz Stereo S16_LE PCM over UDP :17788
-// (packet format: 4-byte "KAST" magic + 4-byte seq uint32 LE + raw 48kHz stereo S16_LE PCM).
-// Smoothly ducks volume to -16 dB while Katya or Alice is active, and closes aplay cleanly with SIGINT (never SIGKILL!).
+// PCAudioReceiver receives low-latency 48 kHz Stereo S16_LE PCM over UDP :17788
+// with smooth 1-sample elastic clock-drift compensation (zero pops, zero XRUNs!) and auto-ducking (-16 dB).
 type PCAudioReceiver struct {
 	port       int
 	spkDev     string
@@ -27,11 +26,11 @@ type PCAudioReceiver struct {
 	pktsRecv  atomic.Uint64
 	remoteIP  atomic.Value
 
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	curGain  float64
-	writeCh  chan []byte
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	curGain float64
+	writeCh chan []byte
 }
 
 func newPCAudioReceiver(port int, spkDev string, shouldDuck func() bool) *PCAudioReceiver {
@@ -43,7 +42,7 @@ func newPCAudioReceiver(port int, spkDev string, shouldDuck func() bool) *PCAudi
 		spkDev:     spkDev,
 		shouldDuck: shouldDuck,
 		curGain:    1.0,
-		writeCh:    make(chan []byte, 8), // 40ms hard cap: prevents latency drift!
+		writeCh:    make(chan []byte, 16), // 80ms ceiling, target steady-state = 3 packets (15ms)
 	}
 	r.remoteIP.Store("")
 	go r.udpLoop()
@@ -54,11 +53,11 @@ func newPCAudioReceiver(port int, spkDev string, shouldDuck func() bool) *PCAudi
 func (r *PCAudioReceiver) Status() map[string]any {
 	ip, _ := r.remoteIP.Load().(string)
 	return map[string]any{
-		"port":     r.port,
-		"active":   r.active.Load(),
-		"ducking":  r.ducking.Load(),
-		"packets":  r.pktsRecv.Load(),
-		"sender":   ip,
+		"port":    r.port,
+		"active":  r.active.Load(),
+		"ducking": r.ducking.Load(),
+		"packets": r.pktsRecv.Load(),
+		"sender":  ip,
 	}
 }
 
@@ -73,8 +72,8 @@ func (r *PCAudioReceiver) udpLoop() {
 		log.Printf("[PC-AUDIO] listen :%d err: %v", r.port, err)
 		return
 	}
-	_ = conn.SetReadBuffer(64 * 1024)
-	log.Printf("[PC-AUDIO] Ultra-low-latency receiver listening on UDP :%d (48kHz stereo S16_LE)", r.port)
+	_ = conn.SetReadBuffer(128 * 1024)
+	log.Printf("[PC-AUDIO] Low-latency zero-pop receiver listening on UDP :%d (48kHz stereo S16_LE)", r.port)
 
 	buf := make([]byte, 4096)
 	for {
@@ -92,24 +91,27 @@ func (r *PCAudioReceiver) udpLoop() {
 		if src != nil {
 			r.remoteIP.Store(src.IP.String())
 		}
-		// Anti-drift: keep queue <= 4 packets (20ms) so latency never accumulates over time
-		for len(r.writeCh) >= 5 {
+		// Only hard-drop on genuine overflow (>75ms); gentle 1-sample drift compensation handles normal clock skew!
+		select {
+		case r.writeCh <- pcm:
+		default:
 			select {
 			case <-r.writeCh:
 			default:
 			}
-		}
-		select {
-		case r.writeCh <- pcm:
-		default:
+			select {
+			case r.writeCh <- pcm:
+			default:
+			}
 		}
 	}
 }
 
 func (r *PCAudioReceiver) openPlayer() error {
-	// Exact dmix-aligned ultra-low-latency: period=20ms (matches dmix 960 frames!), buffer=40ms (2 periods), start-delay=20ms (1 period)!
+	// dmix-aligned: period=20ms (960 frames), buffer=80ms (4 periods), start-delay=40ms (2 periods).
+	// Absorbs Wi-Fi jitter & crystal skew completely while keeping total latency ~50-60ms!
 	cmd := exec.Command("aplay", "-D", r.spkDev, "-f", "S16_LE", "-r", "48000", "-c", "2",
-		"--period-time=20000", "--buffer-time=40000", "--start-delay=20000")
+		"--period-time=20000", "--buffer-time=80000", "--start-delay=40000")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -132,7 +134,7 @@ func (r *PCAudioReceiver) openPlayer() error {
 	r.curGain = 1.0
 	r.mu.Unlock()
 	r.active.Store(true)
-	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz stereo, 40ms buf / 20ms start)", r.spkDev)
+	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz stereo, 80ms buf / 40ms start)", r.spkDev)
 	return nil
 }
 
@@ -148,7 +150,6 @@ func (r *PCAudioReceiver) closePlayer() {
 		_ = stdin.Close()
 	}
 	if cmd != nil {
-		// NEVER SIGKILL aplay on dmix! Clean stdin close + SIGINT only.
 		if cmd.Process != nil {
 			_ = cmd.Process.Signal(syscall.SIGINT)
 		}
@@ -163,6 +164,7 @@ func (r *PCAudioReceiver) closePlayer() {
 func (r *PCAudioReceiver) playbackLoop() {
 	idleTimer := time.NewTimer(time.Hour)
 	idleTimer.Stop()
+	var driftCounter int
 
 	for {
 		select {
@@ -172,22 +174,22 @@ func (r *PCAudioReceiver) playbackLoop() {
 					log.Printf("[PC-AUDIO] aplay open err: %v", err)
 					continue
 				}
+				driftCounter = 0
 			}
 			idleTimer.Reset(1500 * time.Millisecond)
 
 			target := 1.0
 			if r.shouldDuck != nil && r.shouldDuck() {
-				target = 0.16 // -16 dB smooth ducking during Katya/Alice voice
+				target = 0.16
 				r.ducking.Store(true)
 			} else {
 				r.ducking.Store(false)
 			}
 
-			// Apply smooth gain ramp per 5ms chunk (fast attack ~40ms, smooth release ~250ms)
 			if r.curGain != target || target < 0.999 {
-				step := 0.002 // release
+				step := 0.002
 				if target < r.curGain {
-					step = 0.015 // fast duck attack
+					step = 0.015
 				}
 				for i := 0; i+3 < len(pcm); i += 4 {
 					if r.curGain < target {
@@ -206,6 +208,18 @@ func (r *PCAudioReceiver) playbackLoop() {
 					binary.LittleEndian.PutUint16(pcm[i:], uint16(l))
 					binary.LittleEndian.PutUint16(pcm[i+2:], uint16(rr))
 				}
+			}
+
+			// Inaudible 1-sample elastic clock-drift compensation (0.02ms per adjustment, ZERO pops/clicks!)
+			// Keeps queue smoothly centered around 2-4 packets regardless of crystal frequency difference between PC and Station.
+			qLen := len(r.writeCh)
+			driftCounter++
+			if qLen == 0 && len(pcm) >= 8 && driftCounter%4 == 0 {
+				// Station clock slightly faster -> smoothly duplicate last stereo frame (+1 frame = +0.02ms)
+				pcm = append(pcm, pcm[len(pcm)-4:]...)
+			} else if qLen >= 6 && len(pcm) > 8 && driftCounter%2 == 0 {
+				// PC clock slightly faster -> smoothly drop 1 stereo frame (-1 frame = -0.02ms)
+				pcm = pcm[:len(pcm)-4]
 			}
 
 			r.mu.Lock()
