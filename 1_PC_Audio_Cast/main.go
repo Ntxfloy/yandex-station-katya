@@ -26,17 +26,41 @@ type GUID struct {
 	Data4 [8]byte
 }
 
+type propKey struct {
+	fmtid GUID
+	pid   uint32
+}
+
+type propVariant struct {
+	vt  uint16
+	r1  uint16
+	r2  uint16
+	r3  uint16
+	ptr uintptr
+	pad uintptr
+}
+
 var (
 	clsidMMDeviceEnumerator = GUID{0xBCDE0395, 0xE52F, 0x467C, [8]byte{0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}}
 	iidIMMDeviceEnumerator  = GUID{0xA95664D2, 0x9614, 0x4F35, [8]byte{0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}}
 	iidIAudioClient         = GUID{0x1CB9AD4C, 0xDBFA, 0x4C32, [8]byte{0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}}
 	iidIAudioCaptureClient  = GUID{0xC8ADBD64, 0xE71E, 0x48A0, [8]byte{0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}}
+	iidIAudioEndpointVolume = GUID{0x5CDF2C82, 0x841E, 0x4546, [8]byte{0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}}
+
+	// Windows IPolicyConfig (standard undocumented interface used by SoundSwitch/EarTrumpet/NirCmd)
+	clsidPolicyConfig = GUID{0x870af99c, 0x171d, 0x4f9e, [8]byte{0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}}
+	iidPolicyConfig   = GUID{0xf8679f50, 0x850a, 0x41cf, [8]byte{0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}}
+
+	pkeyFriendlyName = propKey{GUID{0xa45c254e, 0xdf1c, 0x4efd, [8]byte{0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14}
 
 	ole32            = syscall.NewLazyDLL("ole32.dll")
 	procCoInitEx     = ole32.NewProc("CoInitializeEx")
 	procCoUninit     = ole32.NewProc("CoUninitialize")
 	procCoCreateInst = ole32.NewProc("CoCreateInstance")
 	procCoTaskFree   = ole32.NewProc("CoTaskMemFree")
+
+	kernel32                 = syscall.NewLazyDLL("kernel32.dll")
+	procSetConsoleCtrlHandle = kernel32.NewProc("SetConsoleCtrlHandler")
 )
 
 const (
@@ -73,10 +97,132 @@ type waveFormatEx struct {
 	Size           uint16
 }
 
+func getDeviceID(dev *comObj) string {
+	var ptr uintptr
+	hr, _, _ := syscall.SyscallN(dev.fn(5), uintptr(unsafe.Pointer(dev)), uintptr(unsafe.Pointer(&ptr)))
+	if int32(hr) < 0 || ptr == 0 {
+		return ""
+	}
+	defer procCoTaskFree.Call(ptr)
+	return syscall.UTF16ToString((*[256]uint16)(unsafe.Pointer(ptr))[:])
+}
+
+func getDeviceName(dev *comObj) string {
+	var store *comObj
+	hr, _, _ := syscall.SyscallN(dev.fn(4), uintptr(unsafe.Pointer(dev)), 0, uintptr(unsafe.Pointer(&store)))
+	if int32(hr) < 0 || store == nil {
+		return "(unknown)"
+	}
+	defer store.release()
+	var pv propVariant
+	hr, _, _ = syscall.SyscallN(store.fn(5), uintptr(unsafe.Pointer(store)), uintptr(unsafe.Pointer(&pkeyFriendlyName)), uintptr(unsafe.Pointer(&pv)))
+	if int32(hr) < 0 || pv.ptr == 0 {
+		return "(unnamed)"
+	}
+	return syscall.UTF16ToString((*[256]uint16)(unsafe.Pointer(pv.ptr))[:])
+}
+
+func getDeviceVolMute(dev *comObj) (volPct int, muted bool) {
+	var vol *comObj
+	hr, _, _ := syscall.SyscallN(dev.fn(3), uintptr(unsafe.Pointer(dev)), uintptr(unsafe.Pointer(&iidIAudioEndpointVolume)), clsctxAll, 0, uintptr(unsafe.Pointer(&vol)))
+	if int32(hr) < 0 || vol == nil {
+		return -1, false
+	}
+	defer vol.release()
+	var scalar float32
+	var m int32
+	_, _, _ = syscall.SyscallN(vol.fn(9), uintptr(unsafe.Pointer(vol)), uintptr(unsafe.Pointer(&scalar)))
+	_, _, _ = syscall.SyscallN(vol.fn(15), uintptr(unsafe.Pointer(vol)), uintptr(unsafe.Pointer(&m)))
+	return int(math.Round(float64(scalar) * 100)), m != 0
+}
+
+func setDefaultPlaybackDevice(devID string) bool {
+	if devID == "" {
+		return false
+	}
+	var pc *comObj
+	hr, _, _ := procCoCreateInst.Call(
+		uintptr(unsafe.Pointer(&clsidPolicyConfig)),
+		0,
+		clsctxAll,
+		uintptr(unsafe.Pointer(&iidPolicyConfig)),
+		uintptr(unsafe.Pointer(&pc)),
+	)
+	if int32(hr) < 0 || pc == nil {
+		return false
+	}
+	defer pc.release()
+	wID, err := syscall.UTF16PtrFromString(devID)
+	if err != nil {
+		return false
+	}
+	// IPolicyConfig::SetDefaultEndpoint is vtable index 13; set for Console (0), Multimedia (1), Communications (2)
+	ok := false
+	for role := uintptr(0); role <= 2; role++ {
+		hr, _, _ = syscall.SyscallN(pc.fn(13), uintptr(unsafe.Pointer(pc)), uintptr(unsafe.Pointer(wID)), role)
+		if int32(hr) >= 0 {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// findVirtualSink looks for a silent virtual playback device (like Steam Streaming Speakers or VB-Cable)
+// so laptop speakers stay 100% silent while full-volume audio streams to the Yandex Station!
+func findVirtualSink() (origID, origName, virtID, virtName string) {
+	var enum *comObj
+	hr, _, _ := procCoCreateInst.Call(
+		uintptr(unsafe.Pointer(&clsidMMDeviceEnumerator)),
+		0,
+		clsctxAll,
+		uintptr(unsafe.Pointer(&iidIMMDeviceEnumerator)),
+		uintptr(unsafe.Pointer(&enum)),
+	)
+	if int32(hr) < 0 || enum == nil {
+		return
+	}
+	defer enum.release()
+
+	var defDev *comObj
+	hr, _, _ = syscall.SyscallN(enum.fn(4), uintptr(unsafe.Pointer(enum)), 0, 0, uintptr(unsafe.Pointer(&defDev)))
+	if int32(hr) >= 0 && defDev != nil {
+		origID = getDeviceID(defDev)
+		origName = getDeviceName(defDev)
+		defDev.release()
+	}
+
+	var col *comObj
+	hr, _, _ = syscall.SyscallN(enum.fn(3), uintptr(unsafe.Pointer(enum)), 0, 1, uintptr(unsafe.Pointer(&col)))
+	if int32(hr) < 0 || col == nil {
+		return
+	}
+	defer col.release()
+
+	var count uint32
+	_, _, _ = syscall.SyscallN(col.fn(3), uintptr(unsafe.Pointer(col)), uintptr(unsafe.Pointer(&count)))
+	for i := uint32(0); i < count; i++ {
+		var d *comObj
+		_, _, _ = syscall.SyscallN(col.fn(4), uintptr(unsafe.Pointer(col)), uintptr(i), uintptr(unsafe.Pointer(&d)))
+		if d == nil {
+			continue
+		}
+		name := getDeviceName(d)
+		low := strings.ToLower(name)
+		if strings.Contains(low, "steam streaming speakers") || strings.Contains(low, "vb-audio") || strings.Contains(low, "cable input") {
+			virtID = getDeviceID(d)
+			virtName = name
+			d.release()
+			break
+		}
+		d.release()
+	}
+	return
+}
+
 type packetSender struct {
 	conn *net.UDPConn
 	seq  uint32
-	buf  []byte // 960 bytes = 5ms @ 48kHz stereo S16_LE
+	buf  []byte
 	peak float64
 }
 
@@ -152,7 +298,6 @@ func discoverKatyaIP(preferred string) (string, int) {
 		}
 		fmt.Printf("Station not responding at %s:8088, auto-scanning local LAN...\n", preferred)
 	}
-	// Find local private /24 prefixes
 	var prefixes []string
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, ifc := range ifaces {
@@ -163,7 +308,7 @@ func discoverKatyaIP(preferred string) (string, int) {
 			for _, a := range addrs {
 				if ipnet, ok := a.(*net.IPNet); ok {
 					ip4 := ipnet.IP.To4()
-					if ip4 != nil && (ip4[0] == 192 && ip4[1] == 168) {
+					if ip4 != nil && ip4[0] == 192 && ip4[1] == 168 {
 						prefixes = append(prefixes, fmt.Sprintf("%d.%d.%d.", ip4[0], ip4[1], ip4[2]))
 					}
 				}
@@ -252,6 +397,14 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 	}
 	defer device.release()
 
+	devName := getDeviceName(device)
+	volPct, isMuted := getDeviceVolMute(device)
+	fmt.Printf("Capturing Windows device: %s (vol=%d%%, muted=%v)\n", devName, volPct, isMuted)
+	if isMuted || volPct == 0 {
+		fmt.Println("!!! ВНИМАНИЕ: Устройство Windows ЗАМЬЮЧЕНО или громкость 0% — WASAPI Loopback получает тишину!")
+		fmt.Println("!!! Включите звук на этом устройстве (или используйте Steam Streaming Speakers).")
+	}
+
 	var audioClient *comObj
 	hr, _, _ = syscall.SyscallN(device.fn(3),
 		uintptr(unsafe.Pointer(device)),
@@ -316,8 +469,7 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 	}
 	defer syscall.SyscallN(audioClient.fn(11), uintptr(unsafe.Pointer(audioClient)))
 
-	fmt.Printf("WASAPI Loopback ACTIVE (%d Hz, %d ch, %d-bit float=%v) -> %s\n", srcRate, srcCh, srcBits, isFloat, target)
-	fmt.Println("Play any sound on Windows (YouTube/music/games). Press Ctrl+C to stop.")
+	fmt.Printf("Streaming (%d Hz, %d ch, %d-bit float=%v) -> %s (~25ms). Press Ctrl+C to stop.\n", srcRate, srcCh, srcBits, isFloat, target)
 
 	ratio := float64(srcRate) / 48000.0
 	var phase float64
@@ -336,13 +488,13 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 		var pktFrames uint32
 		hr, _, _ = syscall.SyscallN(capClient.fn(5), uintptr(unsafe.Pointer(capClient)), uintptr(unsafe.Pointer(&pktFrames)))
 		if uint32(hr) == audclntEDeviceInvalidated {
-			fmt.Println("\nWindows audio device changed! Reconnecting to new default device...")
+			fmt.Println("\nWindows audio device changed! Reconnecting...")
 			return true, false
 		}
 		if int32(hr) < 0 || pktFrames == 0 {
 			if time.Since(lastLog) >= time.Second {
 				lastLog = time.Now()
-				fmt.Printf("\r-> %s | pkts=%d | level=%s (waiting for Windows audio...)   ", target, sender.seq, levelBar(sender.peak))
+				fmt.Printf("\r-> %s | pkts=%d | level=%s (waiting for audio...)   ", target, sender.seq, levelBar(sender.peak))
 				sender.peak = 0
 			}
 			time.Sleep(4 * time.Millisecond)
@@ -457,6 +609,7 @@ func main() {
 	ip := flag.String("ip", "192.168.0.4", "IP адрес Яндекс Станции (или 'auto' для автопоиска)")
 	port := flag.Int("port", 17788, "UDP порт приёмника на Станции")
 	testTone := flag.Bool("tone", false, "Отправить короткий тестовый аккорд и выйти")
+	autoVirt := flag.Bool("virtual", true, "Автоматически переключать вывод Windows на виртуальный Steam Streaming Speakers (чтобы динамики ноутбука молчали)")
 	flag.Parse()
 
 	stationIP, vol := discoverKatyaIP(*ip)
@@ -486,8 +639,45 @@ func main() {
 	}
 	defer procCoUninit.Call()
 
-	sigCh := make(chan os.Signal, 1)
+	var restoreOnce sync.Once
+	var origDevID, origDevName string
+	restoreAudio := func() {
+		restoreOnce.Do(func() {
+			if origDevID != "" {
+				setDefaultPlaybackDevice(origDevID)
+				fmt.Printf("\nRestored Windows output -> %s\n", origDevName)
+			}
+		})
+	}
+
+	if *autoVirt {
+		oID, oName, vID, vName := findVirtualSink()
+		if vID != "" && vID != oID {
+			if setDefaultPlaybackDevice(vID) {
+				origDevID = oID
+				origDevName = oName
+				fmt.Printf("Auto-switched Windows output -> %s (laptop speakers silent!)\n", vName)
+				fmt.Printf("(Will automatically restore -> %s on exit)\n", oName)
+				time.Sleep(350 * time.Millisecond)
+			}
+		}
+	}
+	defer restoreAudio()
+
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	// Also restore original Windows output when user clicks [X] to close console window!
+	cb := syscall.NewCallback(func(ctrlType uint32) uintptr {
+		restoreAudio()
+		select {
+		case sigCh <- os.Interrupt:
+		default:
+		}
+		time.Sleep(150 * time.Millisecond)
+		return 0
+	})
+	_, _, _ = procSetConsoleCtrlHandle.Call(cb, 1)
 
 	for {
 		restart, exitNow := runCaptureSession(sender, target, sigCh)
