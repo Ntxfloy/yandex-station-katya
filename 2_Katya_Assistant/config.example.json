@@ -1,0 +1,28 @@
+{
+  "opencode_url": "https://opencode.ai/zen/go/v1/chat/completions",
+  "opencode_key": "YOUR_OPENCODE_OR_OPENAI_API_KEY",
+  "opencode_model": "claude-haiku-5-5",
+  "opencode_session": "katya-station-01",
+  "voice": "shitova.gpu",
+  "vqe_gain": 48.0,
+  "auto_whisper": true,
+  "web_addr": ":8088",
+  "pc_audio_port": 17788,
+  "memory_file": "/bkupgrade/katya/memory.json",
+  "system_prompt": "Ты — Катя, умный, живой и тёплый голосовой ассистент в умной колонке. Отвечай по-русски естественной разговорной речью, без звёздочек, списков и markdown. Обычно отвечай 1-3 короткими предложениями, а если просят подробно разобрать тему — расскажи глубже. У тебя есть доступ в интернет через MCP поиск, долговременная память (remember_fact / forget_fact), смена голоса (set_voice), погода, курсы ЦБ, время, таймеры, нативная громкость (set_volume), управление плеером (control_media) и передача команд для Яндекс Музыки или умного дома (delegate_to_station). Никогда не называй вслух своё имя в ответе, если не спрашивают прямо.",
+  "kws_bin": "/bkupgrade/katya/sherpa/bin/sherpa-onnx-keyword-spotter-alsa",
+  "kws_dir": "/bkupgrade/katya/kws",
+  "loop_play_dev": "plughw:1,0,0",
+  "loop_cap_dev": "plughw:1,1,0",
+  "spk_dev": "soft_volume",
+  "ca_file": "/system/vendor/quasar/ca-certificates.crt",
+  "mcp_servers": [
+    {
+      "name": "search",
+      "url": "http://YOUR_VPS_IP:3847/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_MCP_AUTH_TOKEN"
+      }
+    }
+  ]
+}

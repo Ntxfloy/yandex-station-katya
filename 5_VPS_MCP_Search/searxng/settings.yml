@@ -1,0 +1,23 @@
+use_default_settings: true
+server:
+  secret_key: "CHANGE_ME_RANDOM_HEX_SECRET_KEY"
+  limiter: false
+  image_proxy: false
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "ru"
+  formats:
+    - html
+    - json
+engines:
+  - name: google
+    disabled: false
+  - name: yandex
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: wikipedia
+    disabled: false

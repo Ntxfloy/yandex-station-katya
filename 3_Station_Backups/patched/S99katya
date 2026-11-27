@@ -1,0 +1,37 @@
+#!/bin/sh
+# Autostart Katya v5 autonomous voice assistant + 64MB zram0 swap (runs alongside Alice)
+
+setup_zram() {
+  if [ -b /dev/zram0 ] && ! grep -q zram0 /proc/swaps 2>/dev/null; then
+    echo 67108864 > /sys/block/zram0/disksize 2>/dev/null
+    mkswap /dev/zram0 >/dev/null 2>&1
+    swapon /dev/zram0 >/dev/null 2>&1
+    sysctl -w vm.swappiness=20 vm.vfs_cache_pressure=150 >/dev/null 2>&1
+  fi
+}
+
+case "$1" in
+  start)
+    setup_zram
+    lsmod | grep -q snd_aloop || insmod /lib/modules/4.9.68/kernel/sound/drivers/snd-aloop.ko 2>/dev/null
+    if [ -x /bkupgrade/katya/katya ]; then
+      start-stop-daemon -S -b -m -p /var/run/katya.pid -x /bin/sh -- -c "sleep 6; export GOMEMLIMIT=40MiB GOGC=50 SSL_CERT_FILE=/system/vendor/quasar/ca-certificates.crt; exec /bkupgrade/katya/katya >> /tmp/katya.log 2>&1"
+    fi
+    ;;
+  stop)
+    P=$(cat /var/run/katya.pid 2>/dev/null)
+    [ -n "$P" ] && kill "$P" 2>/dev/null || true
+    killall sherpa-onnx-keyword-spotter-alsa sherpa-onnx-alsa 2>/dev/null || true
+    rm -f /var/run/katya.pid
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac
+exit 0

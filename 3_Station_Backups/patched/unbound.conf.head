@@ -1,0 +1,12 @@
+server:
+	msg-cache-size: 2m
+	rrset-cache-size: 2m
+	username: "nobody"
+	local-zone: "clck.yandex.net." refuse
+	local-zone: "clck.yasmina.yango.com." refuse
+forward-zone:
+	name: "."
+	forward-addr: "77.88.8.1"
+	forward-addr: "77.88.8.8"
+	forward-addr: "77.88.8.88"
+	forward-addr: "77.88.8.2"

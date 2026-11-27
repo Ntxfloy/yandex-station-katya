@@ -1,0 +1,12 @@
+# Secrets & local personal configs (NEVER commit!)
+2_Katya_Assistant/config.json
+2_Katya_Assistant/memory.json
+README_КАК_ПОЛЬЗОВАТЬСЯ.md
+.env
+*.key
+*.pem
+*.dat
+*.log
+
+# Third-party lite-kit stand (contains private cert, firmware zip, and device sync logs)
+4_Root_Stand_Archive/lite-kit/

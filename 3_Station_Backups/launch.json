@@ -1,0 +1,78 @@
+{
+    "nodes": [
+        {
+            "name": "main",
+            "root": ".",
+            "tasks": [
+                {
+                    "name": "updatesd",
+                    "delay": 5,
+                    "allowedRestartIntervalSeconds": 600,
+                    "root": ".",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--updatesd"
+                    ],
+                    "order": 3,
+                    "log": false
+                },
+                {
+                    "name": "mediad",
+                    "delay": 5,
+                    "allowedRestartIntervalSeconds": 10,
+                    "root": ".",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--mediad"
+                    ],
+                    "envs": [
+                        "MALLOC_ARENA_MAX=2",
+                        "CA_CERTIFICATES=/system/vendor/quasar/ca-certificates.crt"
+                    ],
+                    "order": 3,
+                    "log": false
+                },
+                {
+                    "name": "telemetry",
+                    "delay": 5,
+                    "allowedRestartIntervalSeconds": 600,
+                    "root": ".",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--telemetry"
+                    ],
+                    "order": 0,
+                    "log": false
+                },
+                {
+                    "name": "maind",
+                    "delay": 5,
+                    "allowedRestartIntervalSeconds": 600,
+                    "root": ".",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--platformd"
+                    ],
+                    "envs": [
+                        "MALLOC_ARENA_MAX=2",
+                        "CA_CERTIFICATES=/system/vendor/quasar/ca-certificates.crt"
+                    ],
+                    "log": false,
+                    "order": 1
+                },
+                {
+                    "name": "fluent-bitd",
+                    "delay": 5,
+                    "allowedRestartIntervalSeconds": 600,
+                    "root": ".",
+                    "path": "/system/vendor/quasar/maind",
+                    "arg": [
+                        "--fluent-bitd"
+                    ],
+                    "order": 0,
+                    "log": false
+                }
+            ]
+        }
+    ]
+}
