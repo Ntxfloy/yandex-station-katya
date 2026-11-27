@@ -609,7 +609,7 @@ func main() {
 	ip := flag.String("ip", "192.168.0.4", "IP адрес Яндекс Станции (или 'auto' для автопоиска)")
 	port := flag.Int("port", 17788, "UDP порт приёмника на Станции")
 	testTone := flag.Bool("tone", false, "Отправить короткий тестовый аккорд и выйти")
-	autoVirt := flag.Bool("virtual", true, "Автоматически переключать вывод Windows на виртуальный Steam Streaming Speakers (чтобы динамики ноутбука молчали)")
+	autoVirt := flag.Bool("virtual", false, "Опционально переключить вывод Windows на виртуальный Steam Streaming Speakers (по умолчанию ВЫКЛ)")
 	flag.Parse()
 
 	stationIP, vol := discoverKatyaIP(*ip)
