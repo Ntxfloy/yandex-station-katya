@@ -220,13 +220,16 @@ func findVirtualSink() (origID, origName, virtID, virtName string) {
 }
 
 type packetSender struct {
-	conn *net.UDPConn
-	seq  uint32
-	buf  []byte
-	peak float64
+	conn     *net.UDPConn
+	seq      uint32
+	buf      []byte
+	inPeak   float64
+	outPeak  float64
+	autoGain bool
+	gain     float64
 }
 
-func newPacketSender(addr string) (*packetSender, error) {
+func newPacketSender(addr string, autoGain bool) (*packetSender, error) {
 	uaddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -236,28 +239,44 @@ func newPacketSender(addr string) (*packetSender, error) {
 		return nil, err
 	}
 	_ = conn.SetWriteBuffer(65536)
-	return &packetSender{conn: conn, buf: make([]byte, 0, 4096)}, nil
+	return &packetSender{conn: conn, buf: make([]byte, 0, 4096), autoGain: autoGain, gain: 1.0}, nil
 }
 
 func (ps *packetSender) pushSample(l, r float64) {
-	if al := math.Abs(l); al > ps.peak {
-		ps.peak = al
+	al := math.Abs(l)
+	ar := math.Abs(r)
+	cur := al
+	if ar > cur {
+		cur = ar
 	}
-	if ar := math.Abs(r); ar > ps.peak {
-		ps.peak = ar
+	if cur > ps.inPeak {
+		ps.inPeak = cur
 	}
-	if l > 1.0 {
-		l = 1.0
-	} else if l < -1.0 {
-		l = -1.0
+	if ps.autoGain && cur > 0.001 {
+		// Smoothly normalize quiet Windows app/mixer streams (e.g. 0.015 -> ~0.35) without clipping loud streams!
+		desired := 0.35 / cur
+		if desired < 1.0 {
+			desired = 1.0
+		} else if desired > 18.0 {
+			desired = 18.0
+		}
+		if desired < ps.gain {
+			ps.gain = ps.gain*0.98 + desired*0.02 // fast attack when loud
+		} else {
+			ps.gain = ps.gain*0.99985 + desired*0.00015 // smooth gentle release
+		}
 	}
-	if r > 1.0 {
-		r = 1.0
-	} else if r < -1.0 {
-		r = -1.0
+	g := ps.gain
+	if !ps.autoGain {
+		g = 1.0
 	}
-	il := int16(l * 32000.0)
-	ir := int16(r * 32000.0)
+	ol := math.Tanh(l * g)
+	or := math.Tanh(r * g)
+	if a := math.Max(math.Abs(ol), math.Abs(or)); a > ps.outPeak {
+		ps.outPeak = a
+	}
+	il := int16(ol * 32000.0)
+	ir := int16(or * 32000.0)
 	var s [4]byte
 	binary.LittleEndian.PutUint16(s[0:2], uint16(il))
 	binary.LittleEndian.PutUint16(s[2:4], uint16(ir))
@@ -494,8 +513,9 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 		if int32(hr) < 0 || pktFrames == 0 {
 			if time.Since(lastLog) >= time.Second {
 				lastLog = time.Now()
-				fmt.Printf("\r-> %s | pkts=%d | level=%s (waiting for audio...)   ", target, sender.seq, levelBar(sender.peak))
-				sender.peak = 0
+				fmt.Printf("\r-> %s | pkts=%d | in=%.3f x%.1f %s (waiting...)   ", target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak))
+				sender.inPeak = 0
+				sender.outPeak = 0
 			}
 			time.Sleep(4 * time.Millisecond)
 			continue
@@ -599,8 +619,9 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 			if silentCount >= srcRate {
 				st = "silent"
 			}
-			fmt.Printf("\r-> %s | pkts=%d | level=%s | %s        ", target, sender.seq, levelBar(sender.peak), st)
-			sender.peak = 0
+			fmt.Printf("\r-> %s | pkts=%d | in=%.3f x%.1f %s | %s        ", target, sender.seq, sender.inPeak, sender.gain, levelBar(sender.outPeak), st)
+			sender.inPeak = 0
+			sender.outPeak = 0
 		}
 	}
 }
@@ -610,6 +631,7 @@ func main() {
 	port := flag.Int("port", 17788, "UDP порт приёмника на Станции")
 	testTone := flag.Bool("tone", false, "Отправить короткий тестовый аккорд и выйти")
 	autoVirt := flag.Bool("virtual", false, "Опционально переключить вывод Windows на виртуальный Steam Streaming Speakers (по умолчанию ВЫКЛ)")
+	autoGain := flag.Bool("autogain", true, "Авто-нормализация тихого звука Windows (мягкий tanh-лимитер, до 18x)")
 	flag.Parse()
 
 	stationIP, vol := discoverKatyaIP(*ip)
@@ -620,7 +642,7 @@ func main() {
 	}
 
 	target := fmt.Sprintf("%s:%d", stationIP, *port)
-	sender, err := newPacketSender(target)
+	sender, err := newPacketSender(target, *autoGain)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "UDP dial error: %v\n", err)
 		os.Exit(1)
