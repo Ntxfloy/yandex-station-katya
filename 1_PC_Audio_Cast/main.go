@@ -4,12 +4,16 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -40,7 +44,7 @@ const (
 	audclntShareModeShared     = 0
 	audclntStreamFlagsLoopback = 0x00020000
 	audclntBufferFlagsSilent   = 0x2
-	waveFormatPCM              = 1
+	audclntEDeviceInvalidated  = 0x88890004
 	waveFormatIEEEFloat        = 3
 	waveFormatExtensible       = 0xFFFE
 )
@@ -69,17 +73,11 @@ type waveFormatEx struct {
 	Size           uint16
 }
 
-type waveFormatExtensibleStruct struct {
-	Format          waveFormatEx
-	ValidBits       uint16
-	ChannelMask     uint32
-	SubFormat       GUID
-}
-
 type packetSender struct {
 	conn *net.UDPConn
 	seq  uint32
-	buf  []byte // accumulates 48kHz stereo S16_LE, flushes every 960 bytes (5ms = 240 frames)
+	buf  []byte // 960 bytes = 5ms @ 48kHz stereo S16_LE
+	peak float64
 }
 
 func newPacketSender(addr string) (*packetSender, error) {
@@ -96,6 +94,12 @@ func newPacketSender(addr string) (*packetSender, error) {
 }
 
 func (ps *packetSender) pushSample(l, r float64) {
+	if al := math.Abs(l); al > ps.peak {
+		ps.peak = al
+	}
+	if ar := math.Abs(r); ar > ps.peak {
+		ps.peak = ar
+	}
 	if l > 1.0 {
 		l = 1.0
 	} else if l < -1.0 {
@@ -112,7 +116,7 @@ func (ps *packetSender) pushSample(l, r float64) {
 	binary.LittleEndian.PutUint16(s[0:2], uint16(il))
 	binary.LittleEndian.PutUint16(s[2:4], uint16(ir))
 	ps.buf = append(ps.buf, s[:]...)
-	if len(ps.buf) >= 960 { // 5ms @ 48kHz stereo S16_LE -> 968-byte single UDP packet (zero fragmentation!)
+	if len(ps.buf) >= 960 {
 		var pkt [968]byte
 		copy(pkt[0:4], "KAST")
 		binary.LittleEndian.PutUint32(pkt[4:8], ps.seq)
@@ -124,14 +128,91 @@ func (ps *packetSender) pushSample(l, r float64) {
 	}
 }
 
+func checkKatyaAt(ip string, timeout time.Duration) (int, bool) {
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get(fmt.Sprintf("http://%s:8088/api/status", ip))
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	var st struct {
+		Version string `json:"version"`
+		Volume  int    `json:"volume"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&st) == nil && strings.Contains(st.Version, "Katya") {
+		return st.Volume, true
+	}
+	return 0, false
+}
+
+func discoverKatyaIP(preferred string) (string, int) {
+	if preferred != "" && preferred != "auto" {
+		if vol, ok := checkKatyaAt(preferred, 1200*time.Millisecond); ok {
+			return preferred, vol
+		}
+		fmt.Printf("Station not responding at %s:8088, auto-scanning local LAN...\n", preferred)
+	}
+	// Find local private /24 prefixes
+	var prefixes []string
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, ifc := range ifaces {
+			if (ifc.Flags&net.FlagUp) == 0 || (ifc.Flags&net.FlagLoopback) != 0 {
+				continue
+			}
+			addrs, _ := ifc.Addrs()
+			for _, a := range addrs {
+				if ipnet, ok := a.(*net.IPNet); ok {
+					ip4 := ipnet.IP.To4()
+					if ip4 != nil && (ip4[0] == 192 && ip4[1] == 168) {
+						prefixes = append(prefixes, fmt.Sprintf("%d.%d.%d.", ip4[0], ip4[1], ip4[2]))
+					}
+				}
+			}
+		}
+	}
+	var (
+		foundIP  string
+		foundVol int
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+	)
+	for _, pfx := range prefixes {
+		for i := 1; i <= 254; i++ {
+			cand := fmt.Sprintf("%s%d", pfx, i)
+			wg.Add(1)
+			go func(ip string) {
+				defer wg.Done()
+				conn, err := net.DialTimeout("tcp", ip+":8088", 400*time.Millisecond)
+				if err != nil {
+					return
+				}
+				conn.Close()
+				if vol, ok := checkKatyaAt(ip, 800*time.Millisecond); ok {
+					mu.Lock()
+					if foundIP == "" {
+						foundIP = ip
+						foundVol = vol
+					}
+					mu.Unlock()
+				}
+			}(cand)
+		}
+	}
+	wg.Wait()
+	if foundIP != "" {
+		return foundIP, foundVol
+	}
+	return preferred, -1
+}
+
 func sendTestChord(ps *packetSender) {
 	fmt.Println("Sending 0.6s stereo test chord (440Hz + 554Hz + 659Hz) to Station Lite...")
 	const total = 48000 * 6 / 10
 	for i := 0; i < total; i++ {
 		t := float64(i) / 48000.0
 		env := math.Sin(math.Pi * float64(i) / float64(total))
-		l := 0.20 * env * (math.Sin(2*math.Pi*440*t) + 0.7*math.Sin(2*math.Pi*554.37*t))
-		r := 0.20 * env * (math.Sin(2*math.Pi*554.37*t) + 0.7*math.Sin(2*math.Pi*659.25*t))
+		l := 0.22 * env * (math.Sin(2*math.Pi*440*t) + 0.7*math.Sin(2*math.Pi*554.37*t))
+		r := 0.22 * env * (math.Sin(2*math.Pi*554.37*t) + 0.7*math.Sin(2*math.Pi*659.25*t))
 		ps.pushSample(l, r)
 		if i%240 == 0 {
 			time.Sleep(4800 * time.Microsecond)
@@ -140,34 +221,17 @@ func sendTestChord(ps *packetSender) {
 	fmt.Printf("Done! Sent %d UDP packets.\n", ps.seq)
 }
 
-func main() {
-	ip := flag.String("ip", "192.168.137.139", "IP адрес Яндекс Станции")
-	port := flag.Int("port", 17788, "UDP порт приёмника на Станции")
-	testTone := flag.Bool("tone", false, "Отправить короткий тестовый аккорд и выйти")
-	flag.Parse()
-
-	target := fmt.Sprintf("%s:%d", *ip, *port)
-	sender, err := newPacketSender(target)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "UDP dial error: %v\n", err)
-		os.Exit(1)
+func levelBar(p float64) string {
+	n := int(p * 12)
+	if n > 12 {
+		n = 12
 	}
-	defer sender.conn.Close()
+	return "[" + strings.Repeat("#", n) + strings.Repeat("-", 12-n) + "]"
+}
 
-	if *testTone {
-		sendTestChord(sender)
-		return
-	}
-
-	hr, _, _ := procCoInitEx.Call(0, 0) // COINIT_MULTITHREADED
-	if int32(hr) < 0 {
-		fmt.Fprintf(os.Stderr, "CoInitializeEx failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
-	}
-	defer procCoUninit.Call()
-
+func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Signal) (needRestart bool, exitNow bool) {
 	var enumerator *comObj
-	hr, _, _ = procCoCreateInst.Call(
+	hr, _, _ := procCoCreateInst.Call(
 		uintptr(unsafe.Pointer(&clsidMMDeviceEnumerator)),
 		0,
 		clsctxAll,
@@ -176,7 +240,7 @@ func main() {
 	)
 	if int32(hr) < 0 || enumerator == nil {
 		fmt.Fprintf(os.Stderr, "CoCreateInstance(MMDeviceEnumerator) failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
+		return true, false
 	}
 	defer enumerator.release()
 
@@ -184,7 +248,7 @@ func main() {
 	hr, _, _ = syscall.SyscallN(enumerator.fn(4), uintptr(unsafe.Pointer(enumerator)), 0, 0, uintptr(unsafe.Pointer(&device)))
 	if int32(hr) < 0 || device == nil {
 		fmt.Fprintf(os.Stderr, "GetDefaultAudioEndpoint failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
+		return true, false
 	}
 	defer device.release()
 
@@ -198,7 +262,7 @@ func main() {
 	)
 	if int32(hr) < 0 || audioClient == nil {
 		fmt.Fprintf(os.Stderr, "Activate(IAudioClient) failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
+		return true, false
 	}
 	defer audioClient.release()
 
@@ -206,7 +270,7 @@ func main() {
 	hr, _, _ = syscall.SyscallN(audioClient.fn(8), uintptr(unsafe.Pointer(audioClient)), uintptr(unsafe.Pointer(&fmtPtr)))
 	if int32(hr) < 0 || fmtPtr == nil {
 		fmt.Fprintf(os.Stderr, "GetMixFormat failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
+		return true, false
 	}
 	defer procCoTaskFree.Call(uintptr(unsafe.Pointer(fmtPtr)))
 
@@ -215,12 +279,10 @@ func main() {
 	srcBits := int(fmtPtr.BitsPerSample)
 	isFloat := fmtPtr.FormatTag == waveFormatIEEEFloat
 	if fmtPtr.FormatTag == waveFormatExtensible {
-		// WAVEFORMATEXTENSIBLE is packed in Windows C ABI: SubFormat.Data1 sits at exact byte offset 24
 		subData1 := *(*uint32)(unsafe.Pointer(uintptr(unsafe.Pointer(fmtPtr)) + 24))
 		isFloat = (subData1 == 3)
 	}
 
-	// 20ms WASAPI loopback buffer (200,000 * 100ns units)
 	hr, _, _ = syscall.SyscallN(audioClient.fn(3),
 		uintptr(unsafe.Pointer(audioClient)),
 		audclntShareModeShared,
@@ -232,7 +294,7 @@ func main() {
 	)
 	if int32(hr) < 0 {
 		fmt.Fprintf(os.Stderr, "IAudioClient.Initialize failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
+		return true, false
 	}
 
 	var capClient *comObj
@@ -243,23 +305,19 @@ func main() {
 	)
 	if int32(hr) < 0 || capClient == nil {
 		fmt.Fprintf(os.Stderr, "GetService(IAudioCaptureClient) failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
+		return true, false
 	}
 	defer capClient.release()
 
 	hr, _, _ = syscall.SyscallN(audioClient.fn(10), uintptr(unsafe.Pointer(audioClient)))
 	if int32(hr) < 0 {
 		fmt.Fprintf(os.Stderr, "IAudioClient.Start failed: 0x%x\n", uint32(hr))
-		os.Exit(1)
+		return true, false
 	}
 	defer syscall.SyscallN(audioClient.fn(11), uintptr(unsafe.Pointer(audioClient)))
 
-	fmt.Printf("Katya Cast ACTIVE! Windows WASAPI (%d Hz, %d ch, %d-bit float=%v) -> Station %s (48kHz stereo, ~25ms latency)\n",
-		srcRate, srcCh, srcBits, isFloat, target)
-	fmt.Println("Press Ctrl+C to stop streaming.")
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	fmt.Printf("WASAPI Loopback ACTIVE (%d Hz, %d ch, %d-bit float=%v) -> %s\n", srcRate, srcCh, srcBits, isFloat, target)
+	fmt.Println("Play any sound on Windows (YouTube/music/games). Press Ctrl+C to stop.")
 
 	ratio := float64(srcRate) / 48000.0
 	var phase float64
@@ -271,14 +329,23 @@ func main() {
 		select {
 		case <-sigCh:
 			fmt.Println("\nStopped.")
-			return
+			return false, true
 		default:
 		}
 
 		var pktFrames uint32
 		hr, _, _ = syscall.SyscallN(capClient.fn(5), uintptr(unsafe.Pointer(capClient)), uintptr(unsafe.Pointer(&pktFrames)))
+		if uint32(hr) == audclntEDeviceInvalidated {
+			fmt.Println("\nWindows audio device changed! Reconnecting to new default device...")
+			return true, false
+		}
 		if int32(hr) < 0 || pktFrames == 0 {
-			time.Sleep(3 * time.Millisecond)
+			if time.Since(lastLog) >= time.Second {
+				lastLog = time.Now()
+				fmt.Printf("\r-> %s | pkts=%d | level=%s (waiting for Windows audio...)   ", target, sender.seq, levelBar(sender.peak))
+				sender.peak = 0
+			}
+			time.Sleep(4 * time.Millisecond)
 			continue
 		}
 
@@ -294,6 +361,10 @@ func main() {
 				uintptr(unsafe.Pointer(&devPos)),
 				uintptr(unsafe.Pointer(&qpcPos)),
 			)
+			if uint32(hr) == audclntEDeviceInvalidated {
+				fmt.Println("\nWindows audio device changed! Reconnecting...")
+				return true, false
+			}
 			if int32(hr) < 0 {
 				break
 			}
@@ -301,7 +372,6 @@ func main() {
 			if numFrames > 0 {
 				if (flags & audclntBufferFlagsSilent) != 0 {
 					silentCount += int(numFrames)
-					// Skip sending once silent > 1s so Station closes aplay cleanly
 					if silentCount < srcRate {
 						for i := uint32(0); i < numFrames; i++ {
 							if srcRate == 48000 {
@@ -371,9 +441,59 @@ func main() {
 			}
 		}
 
-		if time.Since(lastLog) >= 5*time.Second {
+		if time.Since(lastLog) >= time.Second {
 			lastLog = time.Now()
-			fmt.Printf("\rStreaming -> %s | packets=%d | silent=%v   ", target, sender.seq, silentCount >= srcRate)
+			st := "LIVE"
+			if silentCount >= srcRate {
+				st = "silent"
+			}
+			fmt.Printf("\r-> %s | pkts=%d | level=%s | %s        ", target, sender.seq, levelBar(sender.peak), st)
+			sender.peak = 0
 		}
+	}
+}
+
+func main() {
+	ip := flag.String("ip", "192.168.0.4", "IP адрес Яндекс Станции (или 'auto' для автопоиска)")
+	port := flag.Int("port", 17788, "UDP порт приёмника на Станции")
+	testTone := flag.Bool("tone", false, "Отправить короткий тестовый аккорд и выйти")
+	flag.Parse()
+
+	stationIP, vol := discoverKatyaIP(*ip)
+	if vol >= 0 {
+		fmt.Printf("Connected to Katya Station at %s (speaker volume=%d%%)\n", stationIP, vol)
+	} else {
+		fmt.Printf("WARNING: Station web API not reachable at %s:8088 (sending UDP anyway)\n", stationIP)
+	}
+
+	target := fmt.Sprintf("%s:%d", stationIP, *port)
+	sender, err := newPacketSender(target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "UDP dial error: %v\n", err)
+		os.Exit(1)
+	}
+	defer sender.conn.Close()
+
+	if *testTone {
+		sendTestChord(sender)
+		return
+	}
+
+	hr, _, _ := procCoInitEx.Call(0, 0)
+	if int32(hr) < 0 {
+		fmt.Fprintf(os.Stderr, "CoInitializeEx failed: 0x%x\n", uint32(hr))
+		os.Exit(1)
+	}
+	defer procCoUninit.Call()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	for {
+		restart, exitNow := runCaptureSession(sender, target, sigCh)
+		if exitNow || !restart {
+			return
+		}
+		time.Sleep(1 * time.Second)
 	}
 }

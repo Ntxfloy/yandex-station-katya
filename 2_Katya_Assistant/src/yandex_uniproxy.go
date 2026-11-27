@@ -497,15 +497,18 @@ func askOpenCodeWithTools(ctx context.Context, client *http.Client, mcp *MCPMana
 	copy(msgs, history)
 	tools := getKatyaTools(mcp)
 
-	for round := 0; round < 4; round++ {
+	for round := 0; round < 7; round++ {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 		payload := map[string]any{
 			"model":    cfg.OpenCodeModel,
 			"messages": msgs,
-			"tools":    tools,
 			"stream":   true,
+		}
+		// On the final round, omit tools so the model is guaranteed to synthesize a final spoken answer
+		if round < 6 {
+			payload["tools"] = tools
 		}
 		body, _ := json.Marshal(payload)
 		req, err := http.NewRequestWithContext(ctx, "POST", cfg.OpenCodeURL, bytes.NewReader(body))
