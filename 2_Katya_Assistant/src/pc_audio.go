@@ -108,10 +108,10 @@ func (r *PCAudioReceiver) udpLoop() {
 }
 
 func (r *PCAudioReceiver) openPlayer() error {
-	// dmix-aligned: period=20ms (960 frames), buffer=80ms (4 periods), start-delay=40ms (2 periods).
-	// Absorbs Wi-Fi jitter & crystal skew completely while keeping total latency ~50-60ms!
+	// dmix-aligned: period=20ms (960 frames), buffer=100ms (5 periods), start-delay=60ms (3 periods).
+	// Absorbs Wi-Fi jitter & crystal skew completely over multi-hour sessions while keeping latency ~65ms!
 	cmd := exec.Command("aplay", "-D", r.spkDev, "-f", "S16_LE", "-r", "48000", "-c", "2",
-		"--period-time=20000", "--buffer-time=80000", "--start-delay=40000")
+		"--period-time=20000", "--buffer-time=100000", "--start-delay=60000")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -134,7 +134,7 @@ func (r *PCAudioReceiver) openPlayer() error {
 	r.curGain = 1.0
 	r.mu.Unlock()
 	r.active.Store(true)
-	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz stereo, 80ms buf / 40ms start)", r.spkDev)
+	log.Printf("[PC-AUDIO] Stream started -> aplay (%s, 48kHz mono-sum->2ch, 100ms buf / 60ms start)", r.spkDev)
 	return nil
 }
 
@@ -186,12 +186,20 @@ func (r *PCAudioReceiver) playbackLoop() {
 				r.ducking.Store(false)
 			}
 
-			if r.curGain != target || target < 0.999 {
-				step := 0.002
-				if target < r.curGain {
-					step = 0.015
-				}
-				for i := 0; i+3 < len(pcm); i += 4 {
+			// CRITICAL FOR YANDEX STATION LITE (TAS5805M mono amp):
+			// Hardware TAS5805M has InMixerDirect=(255,0) and InMixerCross=(0,0) -> it ONLY plays Left channel and drops Right!
+			// Fold stereo cleanly to mono (L+R)/2 on both channels so 100% of left+right instruments/vocals reach the speaker,
+			// combined with smooth ducking gain in a single pass.
+			needRamp := (r.curGain != target || target < 0.999)
+			step := 0.002
+			if target < r.curGain {
+				step = 0.015
+			}
+			for i := 0; i+3 < len(pcm); i += 4 {
+				l := int32(int16(binary.LittleEndian.Uint16(pcm[i:])))
+				rr := int32(int16(binary.LittleEndian.Uint16(pcm[i+2:])))
+				m := (l + rr) >> 1 // exact lossless mono sum, never clips
+				if needRamp {
 					if r.curGain < target {
 						r.curGain += step
 						if r.curGain > target {
@@ -203,20 +211,28 @@ func (r *PCAudioReceiver) playbackLoop() {
 							r.curGain = target
 						}
 					}
-					l := int16(float64(int16(binary.LittleEndian.Uint16(pcm[i:]))) * r.curGain)
-					rr := int16(float64(int16(binary.LittleEndian.Uint16(pcm[i+2:]))) * r.curGain)
-					binary.LittleEndian.PutUint16(pcm[i:], uint16(l))
-					binary.LittleEndian.PutUint16(pcm[i+2:], uint16(rr))
+					m = int32(float64(m) * r.curGain)
 				}
+				u := uint16(int16(m))
+				binary.LittleEndian.PutUint16(pcm[i:], u)
+				binary.LittleEndian.PutUint16(pcm[i+2:], u)
 			}
 
-			// Inaudible 1-sample elastic clock-drift compensation (0.02ms per adjustment, ZERO pops/clicks!)
+			// Inaudible 1-sample interpolated elastic clock-drift compensation (0.02ms per adjustment, ZERO pops/clicks!)
 			// Keeps queue smoothly centered around 2-4 packets regardless of crystal frequency difference between PC and Station.
 			qLen := len(r.writeCh)
 			driftCounter++
 			if qLen == 0 && len(pcm) >= 8 && driftCounter%4 == 0 {
-				// Station clock slightly faster -> smoothly duplicate last stereo frame (+1 frame = +0.02ms)
-				pcm = append(pcm, pcm[len(pcm)-4:]...)
+				// Station clock slightly faster -> smoothly insert linearly interpolated frame (+1 frame = +0.02ms)
+				n := len(pcm)
+				s1 := int32(int16(binary.LittleEndian.Uint16(pcm[n-8:])))
+				s2 := int32(int16(binary.LittleEndian.Uint16(pcm[n-4:])))
+				mid := uint16(int16((s1 + s2) >> 1))
+				pcm = append(pcm, byte(mid), byte(mid>>8), byte(mid), byte(mid>>8))
+				// Swap last two frames so order is s1, mid, s2
+				copy(pcm[n:n+4], pcm[n-4:n])
+				binary.LittleEndian.PutUint16(pcm[n-4:], mid)
+				binary.LittleEndian.PutUint16(pcm[n-2:], mid)
 			} else if qLen >= 6 && len(pcm) > 8 && driftCounter%2 == 0 {
 				// PC clock slightly faster -> smoothly drop 1 stereo frame (-1 frame = -0.02ms)
 				pcm = pcm[:len(pcm)-4]

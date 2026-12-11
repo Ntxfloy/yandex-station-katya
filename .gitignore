@@ -10,3 +10,20 @@ README_КАК_ПОЛЬЗОВАТЬСЯ.md
 
 # Third-party lite-kit stand (contains private cert, firmware zip, and device sync logs)
 4_Root_Stand_Archive/lite-kit/
+
+# Rust / Android / Gradle build outputs & local machine paths
+**/target/
+**/.gradle/
+**/.kotlin/
+**/.idea/
+**/android/build/
+**/android/app/build/
+**/local.properties
+**/jniLibs/
+**/dist/
+*.apk
+*.aab
+*.so
+*.iml
+2_Katya_Assistant/katya
+1_PC_Audio_Cast/katya_cast.exe

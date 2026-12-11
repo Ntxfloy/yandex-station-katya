@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Katya EQ</string>
+    <string name="tile_label">Katya EQ</string>
+    <string name="notif_channel">Эквалайзер</string>
+</resources>

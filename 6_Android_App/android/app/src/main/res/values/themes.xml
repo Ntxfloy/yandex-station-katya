@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="katya_bg">#FF0B0E14</color>
+    <color name="katya_accent">#FF34D399</color>
+    <color name="katya_violet">#FFA78BFA</color>
+
+    <style name="Theme.KatyaCast" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/katya_bg</item>
+        <item name="android:statusBarColor">@color/katya_bg</item>
+        <item name="android:navigationBarColor">@color/katya_bg</item>
+        <item name="android:colorAccent">@color/katya_accent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

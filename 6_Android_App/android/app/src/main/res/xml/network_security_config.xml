@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Станция отдаёт API по чистому HTTP (http://<IP>:8088) в локальной сети, адрес заранее неизвестен (DHCP).
+  Domain-config не поддерживает подсети, поэтому cleartext разрешён базово: приложение ходит ТОЛЬКО
+  к локальным LAN-адресам (10/8, 172.16/12, 192.168/16) и не обращается в интернет.
+  Примечание: HTTP-клиент живёт в Rust (сырые сокеты), но конфиг нужен и для любых Java-запросов.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="true">local</domain>
+        <domain includeSubdomains="true">lan</domain>
+        <domain includeSubdomains="true">home</domain>
+    </domain-config>
+</network-security-config>

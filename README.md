@@ -37,7 +37,8 @@
 │   └── src/
 ├── 3_Station_Backups/         # Примеры/патчи системных конфигов (S99katya + zram0, launch.json без телеметрии/OTA, unbound.conf.head)
 ├── 4_Root_Stand_Archive/      # WinDivert helper (hotspot_divert.py); сам стенд рутирования см. krevetkqqq/lite-kit
-└── 5_VPS_MCP_Search/          # Docker Compose для SearXNG + mcp-searxng (Streamable HTTP + Bearer auth)
+├── 5_VPS_MCP_Search/          # Docker Compose для SearXNG + mcp-searxng (Streamable HTTP + Bearer auth)
+└── 6_Android_App/             # Android-приложения с ядром на Rust: Katya Cast & Control + системный эквалайзер Katya EQ (phone_eq/)
 ```
 
 ---

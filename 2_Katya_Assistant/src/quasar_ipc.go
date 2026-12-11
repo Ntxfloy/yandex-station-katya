@@ -234,12 +234,29 @@ func (q *QuasarIPC) streamVQEOnce(ctx context.Context, gain float64, onPCM func(
 	var buf []byte
 	var out []byte
 	loggedFirst := false
-	// Fixed clean gain (48x) + soft tanh limiter: keeps post-AEC music residue quiet (~350 RMS)
-	// while preserving huge speech-to-music SNR with zero clipping on close/loud voice!
+	// Clean speech-band front-end for KWS & ASR during loud music:
+	//   1) 2nd-order Butterworth High-Pass Filter @ 180 Hz removes speaker-enclosure sub-bass/bass rumble
+	//      that linear AEC cannot cancel, preventing bass from masking quiet "катя" consonants (1.5-6 kHz).
+	//   2) Fixed gain (default 85x) + linear pass-through up to 85% FS (soft-knee limiter ONLY above 27850)
+	//      so quiet speech sits right in Sherpa-ONNX's sweet spot with ZERO intermodulation from residual bass.
 	fixedGain := gain
-	if fixedGain < 32.0 {
-		fixedGain = 48.0
+	if fixedGain < 20.0 {
+		fixedGain = 85.0
 	}
+	const (
+		hpfFc = 180.0
+		hpfFs = 16000.0
+	)
+	w0 := 2.0 * math.Pi * hpfFc / hpfFs
+	cosW := math.Cos(w0)
+	alpha := math.Sin(w0) / math.Sqrt2
+	a0 := 1.0 + alpha
+	b0 := ((1.0 + cosW) * 0.5) / a0
+	b1 := -(1.0 + cosW) / a0
+	b2 := b0
+	a1 := (-2.0 * cosW) / a0
+	a2 := (1.0 - alpha) / a0
+	var x1, x2, y1, y2 float64
 
 	for {
 		if ctx.Err() != nil {
@@ -273,11 +290,23 @@ func (q *QuasarIPC) streamVQEOnce(ctx context.Context, gain float64, onPCM func(
 			out = out[:len(data)]
 			var maxAbs int32
 			var outSumSq float64
+			const knee = 27850.0
+			const head = 32500.0 - knee
 			for i := 0; i < nSamp; i++ {
-				s := float64(int16(binary.LittleEndian.Uint16(data[i*2:])))
-				// Soft-knee tanh limiter: linear for normal/far speech, smooth compression near ±32000 (zero harsh clipping)
-				v := 31500.0 * math.Tanh((s*fixedGain)/31500.0)
-				iv := int16(v)
+				x0 := float64(int16(binary.LittleEndian.Uint16(data[i*2:])))
+				// 2nd-order Butterworth HPF @ 180 Hz
+				y0 := b0*x0 + b1*x1 + b2*x2 - a1*y1 - a2*y2
+				x2, x1 = x1, x0
+				y2, y1 = y1, y0
+
+				v := y0 * fixedGain
+				// Pure linear below ±27850 (zero intermodulation!), smooth soft-knee ceiling only on loud peaks
+				if v > knee {
+					v = knee + head*math.Tanh((v-knee)/head)
+				} else if v < -knee {
+					v = -knee - head*math.Tanh((-v-knee)/head)
+				}
+				iv := int16(math.Round(v))
 				outSumSq += v * v
 				if int32(iv) > maxAbs {
 					maxAbs = int32(iv)
@@ -290,7 +319,7 @@ func (q *QuasarIPC) streamVQEOnce(ctx context.Context, gain float64, onPCM func(
 			q.vqeLiveGainX10.Store(int32(fixedGain * 10))
 			if !loggedFirst {
 				loggedFirst = true
-				log.Printf("[VQE] First vqe_0 soft-tanh frame! bytes=%d gain=%.1fx peak=%d", len(out), fixedGain, maxAbs)
+				log.Printf("[VQE] First vqe_0 HPF180+linear frame! bytes=%d gain=%.1fx peak=%d", len(out), fixedGain, maxAbs)
 			}
 			onPCM(out)
 		}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Катя Cast</string>
+    <string name="notif_channel">Трансляция звука на Станцию</string>
+    <string name="notif_channel_desc">Статус потока и быстрые кнопки громкости</string>
+</resources>

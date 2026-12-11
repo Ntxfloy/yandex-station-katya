@@ -1,0 +1,6 @@
+# 16 KB page-size compatible ELF segments (required by Google Play for Android 15+ arm64 devices).
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

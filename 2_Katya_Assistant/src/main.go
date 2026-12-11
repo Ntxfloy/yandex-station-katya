@@ -155,7 +155,8 @@ func startVQELoopFeeder(quasar *QuasarIPC, loopPlayDev string, gain float64, hub
 	// Writer goroutine to snd-aloop (never blocks VQE TCP reader)
 	go func() {
 		for {
-			cmd := exec.Command("aplay", "-q", "-D", loopPlayDev, "-f", "S16_LE", "-r", "16000", "-c", "1")
+			cmd := exec.Command("aplay", "-q", "-D", loopPlayDev, "-f", "S16_LE", "-r", "16000", "-c", "1",
+				"--period-time=20000", "--buffer-time=80000")
 			stdin, err := cmd.StdinPipe()
 			if err != nil {
 				time.Sleep(time.Second)

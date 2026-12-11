@@ -1,0 +1,15 @@
+# Rust
+rust_core/target/
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# Собираемые артефакты (пересобираются build_android.ps1)
+android/app/src/main/jniLibs/
+dist/

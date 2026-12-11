@@ -227,16 +227,19 @@ func findVirtualSink() (origID, origName, virtID, virtName string) {
 }
 
 type packetSender struct {
-	conn     *net.UDPConn
-	seq      uint32
-	buf      []byte
-	inPeak   float64
-	outPeak  float64
-	autoGain bool
-	gain     float64
+	conn      *net.UDPConn
+	seq       uint32
+	buf       []byte
+	inPeak    float64
+	outPeak   float64
+	autoGain  bool
+	fixedGain float64
+	gain      float64
+	rmsAcc    float64
+	rmsCount  int
 }
 
-func newPacketSender(addr string, autoGain bool) (*packetSender, error) {
+func newPacketSender(addr string, autoGain bool, fixedGain float64) (*packetSender, error) {
 	uaddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -253,7 +256,30 @@ func newPacketSender(addr string, autoGain bool) (*packetSender, error) {
 			_ = syscall.SetsockoptInt(syscall.Handle(fd), syscall.IPPROTO_IP, ipTOS, 0xB8)
 		})
 	}
-	return &packetSender{conn: conn, buf: make([]byte, 0, 4096), autoGain: autoGain, gain: 1.0}, nil
+	if fixedGain <= 0 {
+		fixedGain = 1.0
+	}
+	return &packetSender{
+		conn:      conn,
+		buf:       make([]byte, 0, 4096),
+		autoGain:  autoGain,
+		fixedGain: fixedGain,
+		gain:      fixedGain,
+	}, nil
+}
+
+// transparentLimit is 100% bit-accurate linear (y = x, 0% THD, flat frequency response) for |x| <= 0.96,
+// and only gently rounds extreme peaks > 0.96 to prevent harsh int16 digital clipping.
+func transparentLimit(x float64) float64 {
+	const knee = 0.96
+	const head = 1.0 - knee
+	if x > knee {
+		return knee + head*math.Tanh((x-knee)/head)
+	}
+	if x < -knee {
+		return -knee - head*math.Tanh((-x-knee)/head)
+	}
+	return x
 }
 
 func (ps *packetSender) pushSample(l, r float64) {
@@ -266,31 +292,40 @@ func (ps *packetSender) pushSample(l, r float64) {
 	if cur > ps.inPeak {
 		ps.inPeak = cur
 	}
-	if ps.autoGain && cur > 0.001 {
-		// Smoothly normalize quiet Windows app/mixer streams (e.g. 0.015 -> ~0.35) without clipping loud streams!
-		desired := 0.35 / cur
-		if desired < 1.0 {
-			desired = 1.0
-		} else if desired > 18.0 {
-			desired = 18.0
-		}
-		if desired < ps.gain {
-			ps.gain = ps.gain*0.98 + desired*0.02 // fast attack when loud
-		} else {
-			ps.gain = ps.gain*0.99985 + desired*0.00015 // smooth gentle release
+	if ps.autoGain {
+		// Slow broadcast RMS leveler (updates every 200ms over real RMS energy — NEVER pumps on bass beats!)
+		ps.rmsAcc += 0.5 * (l*l + r*r)
+		ps.rmsCount++
+		if ps.rmsCount >= 9600 { // 200ms @ 48kHz
+			rms := math.Sqrt(ps.rmsAcc / float64(ps.rmsCount))
+			ps.rmsAcc = 0
+			ps.rmsCount = 0
+			if rms > 0.002 {
+				desired := 0.22 / rms
+				if desired < 1.0 {
+					desired = 1.0
+				} else if desired > 8.0 {
+					desired = 8.0
+				}
+				if desired < ps.gain {
+					ps.gain = ps.gain*0.75 + desired*0.25 // gentle ducking if track gets louder
+				} else {
+					ps.gain = ps.gain*0.92 + desired*0.08 // very slow ~2.5s release
+				}
+			}
 		}
 	}
-	g := ps.gain
-	if !ps.autoGain {
-		g = 1.0
+	g := ps.fixedGain
+	if ps.autoGain {
+		g = ps.gain
 	}
-	ol := math.Tanh(l * g)
-	or := math.Tanh(r * g)
+	ol := transparentLimit(l * g)
+	or := transparentLimit(r * g)
 	if a := math.Max(math.Abs(ol), math.Abs(or)); a > ps.outPeak {
 		ps.outPeak = a
 	}
-	il := int16(ol * 32000.0)
-	ir := int16(or * 32000.0)
+	il := int16(math.Round(ol * 32767.0))
+	ir := int16(math.Round(or * 32767.0))
 	var s [4]byte
 	binary.LittleEndian.PutUint16(s[0:2], uint16(il))
 	binary.LittleEndian.PutUint16(s[2:4], uint16(ir))
@@ -503,7 +538,7 @@ func runCaptureSession(sender *packetSender, target string, sigCh <-chan os.Sign
 	}
 	defer syscall.SyscallN(audioClient.fn(11), uintptr(unsafe.Pointer(audioClient)))
 
-	fmt.Printf("Streaming (%d Hz, %d ch, %d-bit float=%v) -> %s [LOW LATENCY ~50ms, ZERO-POP, WMM Voice QoS]. Ctrl+C to stop.\n", srcRate, srcCh, srcBits, isFloat, target)
+	fmt.Printf("Streaming (%d Hz, %d ch, %d-bit float=%v) -> %s [HI-FI LINEAR, ZERO-PUMP, ~65ms, WMM Voice QoS]. Ctrl+C to stop.\n", srcRate, srcCh, srcBits, isFloat, target)
 
 	// Async stats logger so Windows console stdout NEVER stalls real-time audio capture!
 	stopLog := make(chan struct{})
@@ -664,7 +699,8 @@ func main() {
 	port := flag.Int("port", 17788, "UDP порт приёмника на Станции")
 	testTone := flag.Bool("tone", false, "Отправить короткий тестовый аккорд и выйти")
 	autoVirt := flag.Bool("virtual", false, "Опционально переключить вывод Windows на виртуальный Steam Streaming Speakers (по умолчанию ВЫКЛ)")
-	autoGain := flag.Bool("autogain", true, "Авто-нормализация тихого звука Windows (мягкий tanh-лимитер, до 18x)")
+	autoGain := flag.Bool("autogain", false, "Медленный RMS автоуровень для тихих источников (по умолчанию ВЫКЛ — чистый линейный Hi-Fi без компрессии)")
+	fixedGain := flag.Float64("gain", 1.0, "Статический коэффициент усиления (по умолчанию 1.0 — 100% линейный звук без искажений)")
 	flag.Parse()
 
 	stationIP, vol := discoverKatyaIP(*ip)
@@ -675,7 +711,7 @@ func main() {
 	}
 
 	target := fmt.Sprintf("%s:%d", stationIP, *port)
-	sender, err := newPacketSender(target, *autoGain)
+	sender, err := newPacketSender(target, *autoGain, *fixedGain)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "UDP dial error: %v\n", err)
 		os.Exit(1)
